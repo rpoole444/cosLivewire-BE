@@ -26,7 +26,12 @@ function moondogTrustedEdition_(message) {
   if (!Number.isFinite(+date) || date.toISOString().slice(0, 10) !== iso
     || !Number.isSafeInteger(receivedMs) || receivedMs <= 0
     || !/^[a-z\d_-]{8,128}$/i.test(message.id || '')) return null;
-  return { issueDate: iso, messageId: message.id, receivedMs, isCorrection: /\b(?:update(?:d)?|correct(?:ed|ion)|revised)\b/i.test(subject) };
+  // Direct Mailchimp deliveries observed in this mailbox authenticate the specific
+  // tenant in the SPF envelope sender, in addition to DMARC and aligned DKIM.
+  const publishingSenderVerified = /\bdkim=pass\b[^;]*\bheader\.i=@mailchimpapp\.com\b/i.test(auth)
+    && /\bspf=pass\b[^;]*\bsmtp\.mailfrom=bounce-mc\.us14_169910457\.[a-z0-9-]+@[a-z0-9.-]+\.(?:mcsv|rsgsv)\.net\b/i.test(auth);
+  return { issueDate: iso, messageId: message.id, receivedMs, publishingSenderVerified,
+    isCorrection: /\b(?:update(?:d)?|correct(?:ed|ion)|revised)\b/i.test(subject) };
 }
 
 function moondogPlainText_(part, messageId) {
@@ -93,6 +98,8 @@ function stageMoondogInbox() {
     const properties = PropertiesService.getScriptProperties();
     const token = properties.getProperty('MOONDOG_INTAKE_TOKEN') || '';
     const endpoint = properties.getProperty('MOONDOG_INTAKE_URL') || '';
+    const mode = properties.getProperty('MOONDOG_INTAKE_MODE') || 'stage';
+    if (!['stage', 'publish_clean'].includes(mode)) throw new Error('Unknown Moondog intake mode.');
     if (!/^https:\/\/api\.alpinegrooveguide\.com\/api\/imports\/automation\/moondog\/stage$/.test(endpoint) || !/^[A-Za-z0-9_-]{32,128}$/.test(token)) {
       throw new Error('Set the scoped intake URL and token in the private script properties.');
     }
@@ -115,7 +122,9 @@ function stageMoondogInbox() {
         headers: { Authorization: 'Bearer ' + token },
         payload: JSON.stringify({
           text, issue_date: candidate.issueDate, message_id: candidate.messageId,
-          is_correction: candidate.isCorrection, mode: 'stage',
+          is_correction: candidate.isCorrection,
+          mode: mode === 'publish_clean' && rechecked.publishingSenderVerified && !candidate.isCorrection
+            ? 'publish_clean' : 'stage',
         }),
         followRedirects: false,
         muteHttpExceptions: true,
@@ -123,7 +132,7 @@ function stageMoondogInbox() {
       const status = response.getResponseCode();
       if (status < 200 || status >= 300) throw new Error('Moondog staging endpoint returned HTTP ' + status + '.');
       properties.setProperty(MOONDOG_STATE_PREFIX + candidate.issueDate, String(candidate.receivedMs));
-      console.log('Staging accepted for Moondog edition ' + candidate.issueDate + '.');
+      console.log('Intake accepted for Moondog edition ' + candidate.issueDate + '.');
     }
   } finally {
     lock.releaseLock();

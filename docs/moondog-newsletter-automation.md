@@ -1,8 +1,8 @@
 # Moondog newsletter intake pilot
 
 The authenticated endpoint normalizes Moondog Mailchimp plain text, checks dates
-and venues, and stages a batch in the existing admin import queue. It makes no
-interface changes and **cannot publish or approve public events**. The existing
+and venues, and stages a batch in the existing admin import queue by default.
+Only the independent opt-in publish mode can approve clean new events. The existing
 manual Moondog and profile imports do not require automation configuration.
 
 ## Verification and rollout
@@ -57,19 +57,25 @@ edit the original listing
 rather than promote a second row. Retry `5xx` with the original message ID.
 Other failures require configuration or source inspection.
 
-## Before independent publishing
+## Optional clean-event publishing
 
-Test with one fresh issue and one corrected issue in a deployment preview.
-Keep publishing as an independent, default-off server capability. It must
-recheck event source ownership, sufficient edition ordering (including stale
-corrections), ambiguities and potential duplicates immediately before writing;
-publish only verified, clean, future events; never overwrite manually edited,
-claimed, or differently sourced events; apply an audited correction only to its
-verified original event; preserve existing venue and artist/profile links; and
-leave unmatched or unclear rows pending. The existing promote path intentionally
-creates unapproved events and marks an entire batch complete, so it must not
-be used blindly for a mixed clean/review queue.
+Only after a fresh normal edition and a corrected edition have been verified in
+staging, apply the publication audit migration. Explicitly set
+`MOONDOG_AUTOMATION_PUBLISH_ENABLED=true` on that backend and
+`MOONDOG_INTAKE_MODE=publish_clean` in the private verified Gmail bridge.
+The request mode is `publish_clean`; ordinary `stage` remains review-only.
+Replaying an existing stage-only message cannot change its mode.
 
-The new integration test exercises the HTTP entry point and the actual staging
-code with SQLite. Preview the database migration and advisory lock on
-PostgreSQL before enabling the pipeline in production.
+The job only inserts a new approved event for a future, warning-free listing
+with an approved linked venue, after rechecking public and pending duplicates.
+It records the linked event ID and automated publication time, keeps any review
+rows pending, and sends no email. Corrected editions are staged for review; it
+never overwrites any existing event, claims, times, or profile links. Operators
+make a verified correction on the original listing. Clear the publish switch
+immediately to stop the job from putting new events on the public calendar.
+Clearing it does not remove listings already published.
+
+Local HTTP and SQLite tests exercise staging, publication, replay, the audit
+marker, and correction protection. Verify both migrations and concurrent replay
+with PostgreSQL and an authorized production-like deployment before enabling
+public publishing.

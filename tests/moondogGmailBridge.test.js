@@ -104,7 +104,15 @@ gotLock = false;
 sandbox.stageMoondogInbox();
 assert.equal(posts.length, 3);
 gotLock = true;
+properties.MOONDOG_INTAKE_MODE = 'publish_clean';
+const stronger = edition('moondog-strong', "11/27/26 Moondog Music's Tunes Around Town", '2026-11-30T23:03:08Z', {
+  auth: auth + '; spf=pass smtp.mailfrom=bounce-mc.us14_169910457.10361963-342e023922@mail158.sea81.mcsv.net',
+});
+const weaker = edition('moondog-weak', "11/28/26 Moondog Music's Tunes Around Town", '2026-11-30T23:10:08Z');
+messages.push(stronger, weaker);
+sandbox.stageMoondogInbox();
+assert.deepEqual(posts.slice(3).map((post) => post.body.mode), ['publish_clean', 'stage']);
 properties.MOONDOG_INTAKE_URL = 'https://unrelated.example/api/imports/automation/moondog/stage';
 assert.throws(() => sandbox.stageMoondogInbox(), /private script properties/);
-assert.equal(posts.length, 3);
+assert.equal(posts.length, 5);
 console.log('Moondog Gmail bridge tests passed');

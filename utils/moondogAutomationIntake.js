@@ -36,7 +36,7 @@ function readIntake(body, now = new Date()) {
     return fail('Plain text is required (maximum 200,000 characters)');
   }
   const mode = body.mode === undefined ? 'preview' : body.mode;
-  if (!['preview', 'stage'].includes(mode)) return fail('Mode must be preview or stage');
+  if (!['preview', 'stage', 'publish_clean'].includes(mode)) return fail('Mode must be preview, stage, or publish_clean');
   if (body.is_correction !== undefined && typeof body.is_correction !== 'boolean') return fail('is_correction must be boolean');
   const sourceUrl = typeof body.source_url === 'string' ? body.source_url : null;
   if (sourceUrl !== null) {

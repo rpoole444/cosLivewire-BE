@@ -163,4 +163,4 @@ function planMoondogEmailImport({
   return out;
 }
 
-module.exports = { extractEmailEvents, planMoondogEmailImport };
+module.exports = { extractEmailEvents, planMoondogEmailImport, moondogEventIdentity: identity };

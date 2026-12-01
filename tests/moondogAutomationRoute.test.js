@@ -4,6 +4,7 @@ const knexFactory = require('knex');
 const express = require('express');
 const dayjs = require('dayjs');
 const migration = require('../db/migrations/20260723090000_add_message_identity_to_import_batches');
+const publicationMigration = require('../db/migrations/20260724090000_audit_automatic_moondog_publication');
 
 const strings = (table, fields) => fields.split(' ').forEach((field) => table.string(field));
 const numbers = (table, fields) => fields.split(' ').forEach((field) => table.integer(field));
@@ -42,6 +43,7 @@ async function createSchema(db) {
       strings(t, 'email first_name last_name');
     });
   await migration.up(db);
+  await publicationMigration.up(db);
 }
 
 test('Moondog intake previews, stages once, queues corrections and cannot publish', async (t) => {
@@ -72,10 +74,12 @@ test('Moondog intake previews, stages once, queues corrections and cannot publis
   delete process.env.MOONDOG_AUTOMATION_TOKEN;
   delete process.env.MOONDOG_AUTOMATION_STAGE_ENABLED;
   delete process.env.MOONDOG_PROMOTER_ID;
+  delete process.env.MOONDOG_AUTOMATION_PUBLISH_ENABLED;
   t.after(() => {
     delete process.env.MOONDOG_AUTOMATION_TOKEN;
     delete process.env.MOONDOG_AUTOMATION_STAGE_ENABLED;
     delete process.env.MOONDOG_PROMOTER_ID;
+    delete process.env.MOONDOG_AUTOMATION_PUBLISH_ENABLED;
   });
   process.env.MOONDOG_PROMOTER_ID = '8';
   const token = 'Abcd_'.repeat(8);
@@ -162,4 +166,36 @@ test('Moondog intake previews, stages once, queues corrections and cannot publis
   assert.equal((await db('events').where({ title: 'Clean Event' }).first()).is_approved, 0);
   const publicEvents = await db('events').where({ is_approved: true }).select('id', 'start_time');
   assert.deepEqual(publicEvents, [{ id: 42, start_time: '17:00:00' }]);
+
+  const autoPayload = {
+    ...payload,
+    text: [
+      `** ${eventDay.format('dddd, MMM D')}`, 'Buffalo Lodge, Fresh Confirmed, 8 p.m.',
+      'Buffalo Lodge, TBA, 11 p.m.', 'New Venue, Unverified, 9 p.m.',
+    ].join('\n'),
+    mode: 'publish_clean',
+    message_id: 'gmail:auto',
+    is_correction: false,
+  };
+  assert.equal((await post(endpoint, autoPayload)).status, 403);
+  process.env.MOONDOG_AUTOMATION_PUBLISH_ENABLED = 'true';
+  // An existing stage-only batch cannot be escalated by replaying its message ID.
+  assert.equal((await post(endpoint, { ...payload, mode: 'publish_clean', is_correction: false })).body.publishedCount, 0);
+  const automatic = await post(endpoint, autoPayload);
+  assert.equal(automatic.status, 201);
+  assert.equal(automatic.body.publishedCount, 1);
+  const newPublic = await db('events').where({ title: 'Fresh Confirmed' }).first();
+  assert.equal(newPublic.is_approved, 1);
+  assert.equal(newPublic.venue_profile_id, 5);
+  const audit = await db('import_events').where({ id: newPublic.source_import_event_id }).first();
+  assert.ok(audit.automation_published_at);
+  assert.equal(audit.promoted_event_id, newPublic.id);
+  assert.equal((await db('import_events').where({ batch_id: automatic.body.batchId, status: 'pending' })).length, 2);
+  assert.equal((await post(endpoint, autoPayload)).body.publishedCount, 0);
+  // An explicit correction stays staged; it cannot create a second event or touch the original ID.
+  const fix = await post(endpoint, { ...autoPayload, message_id: 'gmail:auto-correction', is_correction: true,
+    text: autoPayload.text.replace('Fresh Confirmed, 8 p.m.', 'Fresh Confirmed, 7 p.m.') });
+  assert.equal(fix.body.publishedCount, 0);
+  assert.deepEqual(await db('events').where({ title: 'Fresh Confirmed' }).select('id', 'start_time'),
+    [{ id: newPublic.id, start_time: '20:00:00' }]);
 });

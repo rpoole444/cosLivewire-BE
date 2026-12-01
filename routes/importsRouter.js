@@ -4,7 +4,7 @@ const utc = require('dayjs/plugin/utc');
 const timezone = require('dayjs/plugin/timezone');
 const customParseFormat = require('dayjs/plugin/customParseFormat');
 const { parseMoondogCalendar } = require('../utils/parseMoondogCalendar');
-const { planMoondogEmailImport } = require('../utils/planMoondogEmailImport');
+const { planMoondogEmailImport, moondogEventIdentity } = require('../utils/planMoondogEmailImport');
 const { checkIntakeToken, readIntake } = require('../utils/moondogAutomationIntake');
 const { mapGoogleCalendarEvents } = require('../utils/googleCalendarImport');
 const { ensureAuth, requireAdmin } = require('../middleware/auth');
@@ -487,6 +487,7 @@ const createImportBatchFromParsedEvents = async (
           ...(automation ? {
             source_message_id: automation.messageId,
             source_issue_date: automation.issueDate,
+            automation_publish_clean: automation.mode === 'publish_clean' && !automation.isCorrection,
             automation_review_lines: JSON.stringify(automation.reviewLines),
           } : {}),
         });
@@ -548,12 +549,19 @@ const createImportBatchFromParsedEvents = async (
       return { batchId: resolvedBatchId, replay: false, rowCount: toInsert.length };
     });
 
-    if (batchResult.replay) return res.json(batchResult);
+    const publication = automation && automation.mode === 'publish_clean' && !automation.isCorrection
+      ? await publishCleanMoondogBatch(batchResult.batchId)
+      : null;
+    if (batchResult.replay) {
+      return res.json(publication ? { ...batchResult, ...publication } : {
+        batchId: batchResult.batchId, replay: true,
+      });
+    }
     return res.status(201).json({
       batchId: batchResult.batchId,
       parsedCount: parsedEvents.length,
       warningCount,
-      ...(automation ? { stagedCount: batchResult.rowCount, stagedForReview: true, publishedCount: 0 } : {}),
+      ...(automation ? { stagedCount: batchResult.rowCount, stagedForReview: true, publishedCount: 0, ...publication } : {}),
     });
   } catch (error) {
     console.error('Error creating import batch:', error);
@@ -698,14 +706,22 @@ const automationStageMoondog = async (req, res) => {
   }
   const input = readIntake(req.body);
   if (input.error) return res.status(400).json({ message: input.error });
-  if (input.mode === 'stage' && process.env.MOONDOG_AUTOMATION_STAGE_ENABLED !== 'true') {
+  if (input.mode !== 'preview' && process.env.MOONDOG_AUTOMATION_STAGE_ENABLED !== 'true') {
     return res.status(403).json({ message: 'Only Moondog preview is enabled' });
   }
+  if (input.mode === 'publish_clean' && process.env.MOONDOG_AUTOMATION_PUBLISH_ENABLED !== 'true') {
+    return res.status(403).json({ message: 'Automatic Moondog publishing is disabled' });
+  }
   try {
-    if (input.mode === 'stage') {
+    if (input.mode !== 'preview') {
       const existing = await knex('import_batches').select('id')
         .where({ source: 'moondog', source_message_id: input.messageId }).first();
-      if (existing) return res.json({ batchId: existing.id, replay: true });
+      if (existing) {
+        const publication = input.mode === 'publish_clean' && !input.isCorrection
+          ? await publishCleanMoondogBatch(existing.id)
+          : null;
+        return res.json({ batchId: existing.id, replay: true, ...publication });
+      }
     }
 
     const [knownVenues, aliases, existing, staged] = await Promise.all([
@@ -1310,30 +1326,31 @@ const generateUniqueEventSlug = async (trx, title, reservedSlugs) => {
   return candidate;
 };
 
-// Promote accepted import events into public events (all-or-nothing).
-importsRouter.post('/:source/:batchId/promote', requireAdmin, async (req, res) => {
-  try {
-    const { source } = req.params;
-    const batchId = Number(req.params.batchId);
-    if (!source || !Number.isInteger(batchId)) {
-      return res.status(400).json({ message: 'Invalid source or batchId' });
-    }
-
-    const summary = await knex.transaction(async (trx) => {
+const promoteImportBatch = ({ source, batchId, reviewerId = null, automatic = false }) =>
+  knex.transaction(async (trx) => {
+      const postgres = ['pg', 'postgresql'].includes(trx.client.config.client);
+      if (postgres && source === 'moondog') {
+        await trx.raw('SELECT pg_advisory_xact_lock(hashtext(?))', ['agg:moondog-staging']);
+      }
       const batch = await trx('import_batches')
         .where({ id: batchId, source })
+        .forUpdate()
         .first();
       if (!batch) return { error: 'batch_not_found' };
       if (batch.status === 'completed') return { error: 'batch_already_completed' };
+      if (automatic && (source !== 'moondog' || !batch.source_message_id || !batch.automation_publish_clean)) {
+        return { error: 'batch_not_eligible_for_automatic_publication' };
+      }
 
       const acceptedEvents = await trx('import_events')
         .where({
           batch_id: batchId,
           source,
-          status: 'accepted',
+          status: automatic ? 'pending' : 'accepted',
         })
         .whereNull('promoted_event_id')
-        .orderBy('id');
+        .orderBy('id')
+        .forUpdate();
 
       const totalEvents = await trx('import_events')
         .where({ batch_id: batchId, source })
@@ -1377,7 +1394,46 @@ importsRouter.post('/:source/:batchId/promote', requireAdmin, async (req, res) =
       const promotedEvents = [];
       const skippedEvents = [];
 
+      const holdAutomatic = async (event, warning) => {
+        await trx('import_events').where({ id: event.id }).update({
+          parse_warnings: JSON.stringify(appendWarning(
+            { ...event, parse_warnings: getImportWarnings(event) }, warning
+          ).parse_warnings),
+        });
+      };
+
       for (const event of acceptedEvents) {
+        if (automatic) {
+          const now = new Date();
+          const localDate = event.date instanceof Date ? event.date.toISOString().slice(0, 10) : String(event.date || '');
+          const localTime = String(event.start_time || '');
+          const dateTime = `${localDate} ${localTime}`;
+          const parsedStart = dayjs(dateTime, 'YYYY-MM-DD HH:mm:ss', true).isValid()
+            ? dayjs.tz(dateTime, 'YYYY-MM-DD HH:mm:ss', 'America/Denver').toDate() : null;
+          const venueIsVerified = event.venue_profile_id && await trx('artists').select('id')
+            .where({ id: event.venue_profile_id, profile_type: 'venue', is_approved: true })
+            .whereNull('deleted_at').first();
+          const readiness = evaluateImportEventReadiness(event);
+          if (!readiness.ready || readiness.warnings.length || readiness.advisory.length ||
+              !venueIsVerified || !/^[a-f0-9]{64}$/.test(event.fingerprint || '') ||
+              !parsedStart || parsedStart <= now ||
+              parsedStart.getTime() - now.getTime() > 15 * 24 * 60 * 60 * 1000 ||
+              dayjs(parsedStart).tz('America/Denver').format('YYYY-MM-DD HH:mm:ss') !== dateTime) {
+            if (!readiness.warnings.length) await holdAutomatic(event, 'automation_not_ready_to_publish');
+            continue;
+          }
+          const competingStaged = await trx('import_events').select('id', 'title', 'artist_display', 'venue_profile_id', 'venue_name', 'date')
+            .where({ source, date: event.date, venue_profile_id: event.venue_profile_id })
+            .whereNot({ id: event.id }).whereIn('status', ['pending', 'accepted'])
+            .whereNull('promoted_event_id');
+          const originalIdentity = moondogEventIdentity({ ...event, date: localDate });
+          if (competingStaged.some((row) => (
+            moondogEventIdentity({ ...row, date: localDate }) === originalIdentity
+          ))) {
+            await holdAutomatic(event, 'automation_conflicting_staged_event');
+            continue;
+          }
+        }
         if (batch.source_message_id && isAutomationCorrection(event)) {
           // The review note identifies the original public event or import row to edit instead.
           await trx('import_events').where({ id: event.id }).update({ status: 'pending' });
@@ -1429,6 +1485,10 @@ importsRouter.post('/:source/:batchId/promote', requireAdmin, async (req, res) =
 
           if (existingEvent) {
             duplicateSkippedCount += 1;
+            if (automatic) {
+              await holdAutomatic(event, 'automation_duplicate_existing_event');
+              continue;
+            }
             skippedEvents.push({
               title,
               venue_name: canonicalVenueName,
@@ -1472,6 +1532,10 @@ importsRouter.post('/:source/:batchId/promote', requireAdmin, async (req, res) =
 
         const duplicateMatch = duplicateMatches
           .map((existing) => {
+            if (automatic && moondogEventIdentity({ ...event, title, date: 'same-date' }) ===
+                moondogEventIdentity({ ...existing, date: 'same-date' })) {
+              return { level: 'exact', score: 1, reason: 'same_venue_date_title', event: existing };
+            }
             const match = scorePotentialDuplicate(
               {
                 ...event,
@@ -1489,10 +1553,14 @@ importsRouter.post('/:source/:batchId/promote', requireAdmin, async (req, res) =
           })
           .filter(Boolean)
           .sort((a, b) => b.score - a.score)
-          .find((match) => match.level === 'exact' || match.level === 'likely');
+          .find((match) => automatic || match.level === 'exact' || match.level === 'likely');
 
         if (duplicateMatch?.event?.id) {
           duplicateSkippedCount += 1;
+          if (automatic) {
+            await holdAutomatic(event, 'automation_possible_duplicate');
+            continue;
+          }
           skippedEvents.push({
             title,
             venue_name: canonicalVenueName,
@@ -1530,7 +1598,7 @@ importsRouter.post('/:source/:batchId/promote', requireAdmin, async (req, res) =
             ticket_price: null,
             age_restriction: event.age_policy || null,
             website_link: event.website_link || null,
-            is_approved: false,
+            is_approved: automatic,
             venue_name: canonicalVenueName,
             venue_profile_id: venueProfileId,
             artist_profile_id: artistProfileId,
@@ -1569,11 +1637,16 @@ importsRouter.post('/:source/:batchId/promote', requireAdmin, async (req, res) =
 
         await trx('import_events')
           .where({ id: event.id })
-          .update({ promoted_event_id: promotedEventId });
+          .update({
+            promoted_event_id: promotedEventId,
+            ...(automatic ? { status: 'accepted', automation_published_at: trx.fn.now() } : {}),
+          });
       }
 
       const hasPendingReview = batch.source_message_id
-        ? await trx('import_events').select('id').where({ batch_id: batchId, source, status: 'pending' }).first()
+        ? await trx('import_events').select('id')
+          .where({ batch_id: batchId, source }).whereIn('status', ['pending', 'accepted'])
+          .whereNull('promoted_event_id').first()
         : false;
       if (!hasPendingReview) {
         await trx('import_batches')
@@ -1589,7 +1662,7 @@ importsRouter.post('/:source/:batchId/promote', requireAdmin, async (req, res) =
         skipped_count: totalCount - promotedCount,
         duplicate_skipped_count: duplicateSkippedCount,
         batch_id: batchId,
-        notification_user_id: sourceOwnerUserId || batch.created_by_user_id || req.user?.id || null,
+        notification_user_id: automatic ? null : sourceOwnerUserId || batch.created_by_user_id || reviewerId || null,
         batch: {
           id: batch.id,
           source: batch.source,
@@ -1603,6 +1676,21 @@ importsRouter.post('/:source/:batchId/promote', requireAdmin, async (req, res) =
       };
     });
 
+const publishCleanMoondogBatch = async (batchId) => {
+  if (process.env.MOONDOG_AUTOMATION_PUBLISH_ENABLED !== 'true') return { publishedCount: 0 };
+  const summary = await promoteImportBatch({ source: 'moondog', batchId, automatic: true });
+  return { publishedCount: summary.promoted_count || 0 };
+};
+
+// Move manually accepted rows to the normal review queue; this route never publishes.
+importsRouter.post('/:source/:batchId/promote', requireAdmin, async (req, res) => {
+  try {
+    const { source } = req.params;
+    const batchId = Number(req.params.batchId);
+    if (!source || !Number.isInteger(batchId)) {
+      return res.status(400).json({ message: 'Invalid source or batchId' });
+    }
+    const summary = await promoteImportBatch({ source, batchId, reviewerId: req.user?.id || null });
     if (summary.error === 'batch_not_found') {
       return res.status(404).json({ message: 'Import batch not found' });
     }
@@ -1814,7 +1902,7 @@ importsRouter.post('/:source/:batchId/events/bulk', ensureAuth, async (req, res)
         baseQuery.where({ status: 'pending' });
       }
 
-      const importEvents = await baseQuery.orderBy('id');
+      const importEvents = await baseQuery.orderBy('id').forUpdate();
       const duplicateCandidates = await findDuplicateCandidates(trx, importEvents);
 
       const selectedEvents = importEvents.filter((event, index) => {
@@ -1907,6 +1995,19 @@ importsRouter.post('/:source/:batchId/events/bulk', ensureAuth, async (req, res)
 
         const payloadKeys = Object.keys(updatePayload);
         if (!payloadKeys.length) return { error: 'empty_edits' };
+        if (batch.automation_publish_clean) {
+          const events = await Promise.all(selectedEvents.map(async (event) => {
+            const [updated] = await trx('import_events').where({ id: event.id })
+              .whereNull('promoted_event_id').update({
+                ...updatePayload,
+                parse_warnings: JSON.stringify(appendWarning(
+                  { ...event, parse_warnings: getImportWarnings(event) }, 'automation_manually_edited'
+                ).parse_warnings),
+              }).returning('*');
+            return updated;
+          }));
+          return { updatedCount: events.filter(Boolean).length, deletedCount: 0, events: events.filter(Boolean) };
+        }
 
         const updatedEvents = await trx('import_events')
           .where({ batch_id: batchId, source })
@@ -2045,6 +2146,7 @@ importsRouter.patch('/:source/:batchId/events/:eventId', ensureAuth, async (req,
     const updatedEvent = await knex.transaction(async (trx) => {
       const event = await trx('import_events')
         .where({ id: eventId, batch_id: batchId, source })
+        .forUpdate()
         .first();
 
       if (!event) return null;
@@ -2054,6 +2156,11 @@ importsRouter.patch('/:source/:batchId/events/:eventId', ensureAuth, async (req,
       if (!canManageBatch(req, batch)) return { error: 'Forbidden', status: 403 };
       if (event.promoted_event_id) return { error: 'Event has already been promoted' };
       if (!Object.keys(updatePayload).length) return event;
+      if (batch.automation_publish_clean) {
+        updatePayload.parse_warnings = JSON.stringify(appendWarning(
+          { ...event, parse_warnings: getImportWarnings(event) }, 'automation_manually_edited'
+        ).parse_warnings);
+      }
 
       if (nextArtistProfileId) {
         const artistProfile = await trx('artists')
