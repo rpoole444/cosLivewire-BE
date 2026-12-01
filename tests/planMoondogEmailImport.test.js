@@ -1,0 +1,91 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const { planMoondogEmailImport: plan } = require('../utils/planMoondogEmailImport');
+const { checkIntakeToken, readIntake } = require('../utils/moondogAutomationIntake');
+
+const fixture = [
+  '** Tunes Around Town Live Music Listings',
+  'Intro paragraph, no listings',
+  '** Thursday, Nov 26',
+  'Buffalo Lodge, Past Jam, 7 p.m.',
+  '** Wednesday, Dec 2',
+  'Black Sheep, Band A, Band B, 7 p.m.',
+  'Buffalo Lodge, Black Rose Acoustic Society Open Mic, 6 p.m.',
+  'Buffalo Lodge, Black Rose Acoustic Society Open Mic, 6 p.m.',
+  'Jack Quinn’s, TBA, 6:30 p.m.',
+  'New Venue, Another Act, 12 noon',
+  '*Jack Quinn’s, Special Holiday Band, 5:30 p.m.',
+  'Black Sheep, Matinee, 12 noon',
+  'Black Sheep, Two Sets, 2 p.m., 7 p.m.',
+  'Moondog Music Shop',
+  'Black Sheep, Footer Escape, 11 p.m.',
+].join('\r\n');
+const base = {
+  text: fixture,
+  issueDate: '2026-11-26',
+  today: '2026-12-01',
+  knownVenues: [
+    { id: 37, display_name: 'The Black Sheep', aliases: ['Black Sheep'] },
+    { id: 5, display_name: 'Buffalo Lodge' },
+    { id: 8, display_name: "Jack Quinn's" },
+  ],
+};
+
+test('reads Mailchimp headings, excludes stale dates and footer, and holds questionable records', () => {
+  const result = plan(base);
+  assert.deepEqual(result.eligible.map((e) => [e.artist_display, e.start_time, e.venue_profile_id]), [
+    ['Black Rose Acoustic Society Open Mic', '18:00:00', 5],
+    ['Matinee', '12:00:00', 37],
+  ]);
+  assert.equal(result.review.find((e) => e.artist_display === 'Another Act').reason, 'unverified_venue');
+  for (const artist of ['TBA', 'Special Holiday Band', 'Band A, Band B', 'Two Sets']) {
+    assert.equal(result.review.find((e) => e.artist_display === artist).reason, 'parser_warning');
+  }
+  assert.equal(result.review.some((e) => /Past Jam|Footer Escape/.test(e.raw_block)), false);
+});
+
+test('same event on a replay is unchanged; only a unique Moondog-origin match is a correction candidate', () => {
+  const existing = {
+    date: '2026-12-02',
+    venue_profile_id: 5,
+    start_time: '17:00:00',
+    source: 'moondog',
+    title: 'Black Rose Acoustic Society Open Mic',
+    id: 10,
+  };
+  const correction = plan({ ...base, existingEvents: [existing], isCorrection: true });
+  assert.deepEqual(correction.correctionCandidates.map((e) => [e.existing_event_id, e.old_start_time, e.start_time]), [
+    [10, '17:00:00', '18:00:00'],
+  ]);
+  const staged = plan({ ...base, existingEvents: [{ ...existing, is_staged: true, batch_id: 8 }], isCorrection: true });
+  assert.equal(staged.correctionCandidates[0].existing_event_id, undefined);
+  assert.equal(staged.correctionCandidates[0].existing_import_event_id, 10);
+  assert.equal(staged.correctionCandidates[0].existing_batch_id, 8);
+  const otherSource = plan({ ...base, existingEvents: [{ ...existing, source: 'profile' }], isCorrection: true });
+  assert.equal(otherSource.correctionCandidates.length, 0);
+  assert.ok(otherSource.review.some((e) => e.reason === 'conflicting_existing_listing'));
+  const duplicate = plan({ ...base, existingEvents: [{ ...existing, start_time: '18:00:00' }] });
+  assert.equal(duplicate.unchanged.length, 1);
+});
+
+test('spans New Year correctly and rejects unsafe broad dates', () => {
+  const text = '** Friday, Jan 1\nBuffalo Lodge, Jam, 6 p.m.';
+  const result = plan({ ...base, issueDate: '2026-12-31', today: '2026-12-31', text });
+  assert.equal(result.eligible[0].date, '2027-01-01');
+  assert.throws(() => plan({ ...base, text: text.replace('Friday', 'Saturday') }), /No dated schedule/);
+  assert.throws(() => plan({ ...base, text: 'Alpine Groove Guide email without events' }), /No dated schedule/);
+});
+
+test('intake requires its own bearer token, selects preview by default and uses Denver date', () => {
+  const token = 'A'.repeat(32);
+  assert.equal(checkIntakeToken('Bearer ' + token, token), true);
+  assert.equal(checkIntakeToken('Bearer ' + token.slice(1) + 'B', token), false);
+  assert.equal(checkIntakeToken('Bearer A', 'A'), false);
+  const now = new Date('2026-12-02T04:00:00Z'); // Still December 1 in Denver.
+  const input = { message_id: 'gmail:1234', issue_date: '2026-11-26', text: fixture };
+  assert.equal(readIntake(input, now).today, '2026-12-01');
+  assert.equal(readIntake(input, now).mode, 'preview');
+  assert.match(readIntake({ ...input, issue_date: '2026-12-02' }, now).error, /last seven/);
+  assert.match(readIntake({ ...input, mode: 'publish' }, now).error, /Mode/);
+  assert.match(readIntake({ ...input, source_url: 'https://other.example' }, now).error, /public Moondog/);
+});

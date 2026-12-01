@@ -1,0 +1,166 @@
+const { parseVenueLine } = require('./parseMoondogCalendar');
+const dayjs = require('dayjs');
+const customParseFormat = require('dayjs/plugin/customParseFormat');
+
+dayjs.extend(customParseFormat);
+
+const DATE_FORMAT = 'YYYY-MM-DD';
+const DAY = /^(?:\*{1,2}\s+)?(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday),\s+([A-Za-z]+)\s+(\d{1,2})(?:\s+\*{1,2})?$/i;
+const TIME = /(?<![\d:])(?:1[0-2]|[1-9])(?::[0-5]\d)?\s*[ap]\.?m\.?(?![\w:])/gi;
+const NOON = /(?:12\s+)?noon\b/gi;
+const END = /^(?:Moondog Music Shop|Want to change how you receive these emails\?)$/i;
+const PROMO = /^(?:\*?\s*(?:Rocky Mountain Highway|Please |Thanks|Subscribe|Shameless|If |You can |We have |We just |Venmo:|Paypal:|At Moondog\b))/i;
+const UNKNOWN = /^(?:tba|tbd|n\/a|unknown)\.?$/i;
+const normalize = (text) => String(text || '').normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase()
+  .replace(/[’']/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
+const timeKey = (value) => /^\d{2}:\d{2}(?::\d{2})?$/.test(String(value)) ? String(value).slice(0, 5) : '';
+
+function findDate(header, issueDate) {
+  const [, weekday, month, day] = header;
+  const year = issueDate.year();
+  const upperMonth = month.slice(0, 1).toUpperCase() + month.slice(1).toLowerCase();
+  for (const candidateYear of [year, year - 1, year + 1]) {
+    const candidate = dayjs(`${upperMonth} ${Number(day)} ${candidateYear}`, ['MMM D YYYY', 'MMMM D YYYY'], true);
+    if (!candidate.isValid() || candidate.format('dddd').toLowerCase() !== weekday.toLowerCase()) continue;
+    const delta = candidate.diff(issueDate, 'day');
+    if (delta >= -7 && delta <= 14) return candidate;
+  }
+  return null;
+}
+
+function extractEmailEvents(text, issueDate) {
+  const reference = dayjs(issueDate, DATE_FORMAT, true);
+  if (!reference.isValid()) throw new Error('A valid issueDate (YYYY-MM-DD, Denver local) is required');
+  if (typeof text !== 'string' || text.length > 200000) throw new Error('Expected plain text, up to 200,000 characters');
+  const candidates = [];
+  const reviewLines = [];
+  let date;
+  let headingCount = 0;
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    const header = DAY.exec(line);
+    if (header) {
+      date = findDate(header, reference);
+      if (date) headingCount += 1;
+      else reviewLines.push({ line, reason: 'invalid_or_out_of_window_heading' });
+      continue;
+    }
+    if (!date) continue;
+    if (END.test(line)) break;
+    if (!line || PROMO.test(line) || /^Open Mics?\b/i.test(line)) continue;
+    const isMarked = /^\*/.test(line);
+    const cleaned = line.replace(/^[-*]\s*/, '').replace(NOON, '12 p.m.');
+    const starts = [...cleaned.matchAll(TIME)];
+    if (!starts.length || !cleaned.includes(',')) continue;
+    // The regular newsletter format is venue, billing, time. Preserve deviations for review,
+    // rather than trying to publish guesses or newsletter prose.
+    if (!/^[^,;.!?]+,/.test(cleaned) || cleaned.length > 240 || !starts.some((m) => !cleaned.slice(m.index + m[0].length).trim())) {
+      reviewLines.push({ date: date.format(DATE_FORMAT), line, reason: 'nonstandard_listing_format' });
+      continue;
+    }
+    const parsed = parseVenueLine(cleaned, date);
+    if (!parsed.length) {
+      reviewLines.push({ date: date.format(DATE_FORMAT), line, reason: 'parser_could_not_read_listing' });
+      continue;
+    }
+    for (const event of parsed) {
+      const warnings = new Set(event.parse_warnings);
+      if (starts.length > 1) warnings.add('multiple_start_times');
+      if (starts[0].index < cleaned.indexOf(',')) warnings.add('invalid_time_position');
+      if (UNKNOWN.test(event.artist_display)) warnings.add('artist_missing');
+      if (isMarked || /\b(?:cancell?ed|postponed|rescheduled|tentative|possibly)\b/i.test(cleaned)) {
+        warnings.add('unconfirmed_or_changed_listing');
+      }
+      // Mailchimp output can contain promotions and prose with a comma and a clock time.
+      // A confirmed venue must be supplied from AGG before any row can be eligible for publishing.
+      candidates.push({ ...event, raw_block: line, parse_warnings: [...warnings] });
+    }
+  }
+  if (!headingCount) throw new Error('No dated schedule blocks matched this issue; do not import');
+  return { candidates, reviewLines };
+}
+
+function identity(event) {
+  const title = normalize(event.artist_display || event.title);
+  const venue = event.venue_profile_id ? `id:${event.venue_profile_id}` : `name:${normalize(event.venue_name)}`;
+  return title && event.date ? `${event.date}|${venue}|${title}` : null;
+}
+
+function planMoondogEmailImport({
+  text, issueDate, today, knownVenues = [], existingEvents = [], isCorrection = false,
+}) {
+  if (!dayjs(today, DATE_FORMAT, true).isValid()) throw new Error('A valid today (YYYY-MM-DD, Denver local) is required');
+  const { candidates, reviewLines } = extractEmailEvents(text, issueDate);
+  const venues = new Map();
+  for (const entry of knownVenues) {
+    if (!entry?.id || !entry.display_name) continue;
+    for (const name of [entry.display_name, ...(entry.aliases || [])]) {
+      const key = normalize(name);
+      if (!key || (venues.has(key) && venues.get(key)?.id === entry.id)) continue;
+      venues.set(key, venues.has(key) ? null : entry);
+    }
+  }
+
+  const rows = candidates.filter((event) => event.date >= today).map((event) => {
+    const venue = venues.get(normalize(event.venue_name));
+    return venue ? { ...event, venue_profile_id: venue.id } : event;
+  });
+  const byIdentity = new Map();
+  const group = (events) => {
+    const result = new Map();
+    for (const event of events) {
+      const key = identity(event);
+      if (key) result.set(key, [...(result.get(key) || []), event]);
+    }
+    return result;
+  };
+  const fromExisting = existingEvents.map((event) => {
+    if (event.venue_profile_id) return event;
+    const venue = venues.get(normalize(event.venue_name));
+    return venue ? { ...event, venue_profile_id: venue.id } : event;
+  });
+  const existing = group(fromExisting);
+  const malformed = reviewLines.filter((item) => !item.date || item.date >= today);
+  const out = { eligible: [], unchanged: [], correctionCandidates: [], review: [], reviewLines: malformed };
+  for (const event of rows) {
+    const key = identity(event);
+    if (key) byIdentity.set(key, new Set([...(byIdentity.get(key) || []), timeKey(event.start_time)]));
+  }
+
+  const seen = new Set();
+  for (const event of rows) {
+    const key = identity(event);
+    const time = timeKey(event.start_time);
+    const keyAtTime = `${key}|${time}`;
+    if (seen.has(keyAtTime) && !event.parse_warnings.length) continue;
+    if (!event.parse_warnings.length) seen.add(keyAtTime);
+    const matches = existing.get(key) || [];
+    const sameTime = matches.filter((match) => timeKey(match.start_time) === time);
+    const eventWithReason = (reason) => ({ ...event, reason });
+    if (event.parse_warnings.length) out.review.push(eventWithReason('parser_warning'));
+    else if (!event.venue_profile_id) out.review.push(eventWithReason('unverified_venue'));
+    else if (byIdentity.get(key)?.size > 1) out.review.push(eventWithReason('multiple_start_times_in_issue'));
+    else if (sameTime.length || matches.some((match) => match.source_fingerprint === event.fingerprint)) {
+      out.unchanged.push(event);
+    } else if (isCorrection && matches.length === 1 && matches[0].source === 'moondog') {
+      // The independent publisher still has to compare edition ordering and ensure the old
+      // event hasn't been claimed, manually edited, or replaced since this snapshot.
+      const prior = matches[0];
+      out.correctionCandidates.push({
+        ...event,
+        ...(prior.is_staged
+          ? { existing_import_event_id: prior.id, existing_batch_id: prior.batch_id }
+          : { existing_event_id: prior.id }),
+        old_start_time: prior.start_time,
+      });
+    } else if (matches.length) {
+      out.review.push(eventWithReason('conflicting_existing_listing'));
+    } else {
+      out.eligible.push(event);
+    }
+  }
+
+  return out;
+}
+
+module.exports = { extractEmailEvents, planMoondogEmailImport };
