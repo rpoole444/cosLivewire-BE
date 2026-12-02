@@ -194,8 +194,29 @@ test('Moondog intake previews, stages once, queues corrections and cannot publis
   assert.equal((await post(endpoint, autoPayload)).body.publishedCount, 0);
   // An explicit correction stays staged; it cannot create a second event or touch the original ID.
   const fix = await post(endpoint, { ...autoPayload, message_id: 'gmail:auto-correction', is_correction: true,
-    text: autoPayload.text.replace('Fresh Confirmed, 8 p.m.', 'Fresh Confirmed, 7 p.m.') });
+    text: autoPayload.text.replace('Fresh Confirmed, 8 p.m.', 'Fresh Confirmed, 8:05 p.m.') });
+  assert.equal(fix.status, 201);
   assert.equal(fix.body.publishedCount, 0);
+  const fixedBatch = await db('import_batches').where({ id: fix.body.batchId }).first();
+  const review = JSON.parse(fixedBatch.automation_review_lines)[0];
+  assert.equal(review.existing_event_id, newPublic.id);
+  assert.equal(review.old_start_time, '20:00:00');
+  assert.equal(review.start_time, '20:05:00');
+  const held = await db('import_events').where({ batch_id: fixedBatch.id, artist_display: 'Fresh Confirmed' }).first();
+  assert.equal(held.status, 'pending');
+  assert.equal(held.promoted_event_id, null);
   assert.deepEqual(await db('events').where({ title: 'Fresh Confirmed' }).select('id', 'start_time'),
     [{ id: newPublic.id, start_time: '20:00:00' }]);
+  const nextDay = eventDay.add(1, 'day');
+  const legend = await post(endpoint, { ...autoPayload, message_id: 'gmail:legend', text: [
+    `** ${eventDay.format('dddd, MMM D')}`, 'Buffalo Lodge, Legend Unmarked Show, 10 p.m.',
+    '* Definitely happening', '*Buffalo Lodge, Legend Marked Show, 11 p.m.',
+    `** ${nextDay.format('dddd, MMM D')}`, 'Buffalo Lodge, Following Normal Date, 7 p.m.',
+  ].join('\n') });
+  assert.equal(legend.status, 201);
+  assert.equal(legend.body.publishedCount, 1);
+  assert.equal((await db('events').where('title', 'like', 'Legend %')).length, 0);
+  assert.equal((await db('events').where({ title: 'Following Normal Date' }).first()).is_approved, 1);
+  assert.equal((await db('import_events').where({ batch_id: legend.body.batchId, status: 'pending' })).length, 2);
+
 });

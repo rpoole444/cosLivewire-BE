@@ -505,7 +505,10 @@ const createImportBatchFromParsedEvents = async (
 
       const rows = stagedEvents.map((event, index) => ({
         batch_id: resolvedBatchId,
-        status: duplicateRejectedRows.has(index) ? 'rejected' : 'pending',
+        // A precise correction is a review note, not a second event. A rounded
+        // fingerprint collision must not hide it or discard the review row.
+        status: duplicateRejectedRows.has(index) && !(automation && isAutomationCorrection(event))
+          ? 'rejected' : 'pending',
         promoter_id: promoterId,
         source,
         user_id: event.user_id || profileDefaults.user_id || null,
@@ -542,7 +545,9 @@ const createImportBatchFromParsedEvents = async (
             this.whereIn('status', ['pending', 'accepted']).orWhereNotNull('promoted_event_id');
           }) : [];
         const existingFingerprints = new Set(currentlyStaged.map((row) => row.fingerprint));
-        toInsert = rows.filter((row) => !existingFingerprints.has(row.fingerprint));
+        toInsert = rows.filter((row) =>
+          isAutomationCorrection(row) || !existingFingerprints.has(row.fingerprint)
+        );
       }
       if (toInsert.length) await trx('import_events').insert(toInsert);
 

@@ -89,3 +89,36 @@ test('intake requires its own bearer token, selects preview by default and uses 
   assert.match(readIntake({ ...input, mode: 'publish' }, now).error, /Mode/);
   assert.match(readIntake({ ...input, source_url: 'https://other.example' }, now).error, /public Moondog/);
 });
+
+test('holds all listings on an asterisk-confirmation date, before and after its legend only', () => {
+  const result = plan({
+    ...base,
+    text: [
+      '** Tuesday, Dec 1',
+      'Buffalo Lodge, Early Unmarked Show, 6 p.m.',
+      '*Buffalo Lodge, Marked Show, 8 p.m.',
+      '* Definitely happening',
+      'Open Mics & Jams',
+      'Buffalo Lodge, Late Unmarked Show, 9 p.m.',
+      '** Wednesday, Dec 2',
+      'Buffalo Lodge, Following Date, 6 p.m.',
+    ].join('\n'),
+  });
+  assert.deepEqual(result.eligible.map((event) => event.artist_display), ['Following Date']);
+  assert.equal(result.review.length, 3);
+  assert.ok(result.review.every((event) => event.parse_warnings.includes('date_confirmation_legend')));
+});
+
+test('exact clock-time corrections survive matching rounded fingerprints', () => {
+  const text = '** Wednesday, Dec 2\nBuffalo Lodge, Reserved Show, 7:05 p.m.';
+  const original = plan({ ...base, text: text.replace('7:05 p.m.', '7 p.m.') }).eligible[0];
+  const incoming = plan({ ...base, text }).eligible[0];
+  assert.equal(original.fingerprint, incoming.fingerprint);
+  const existingEvents = [{ ...original, id: 10, source: 'moondog', source_fingerprint: original.fingerprint }];
+  const corrected = plan({ ...base, text, existingEvents, isCorrection: true });
+  assert.equal(corrected.unchanged.length, 0);
+  assert.deepEqual(corrected.correctionCandidates.map((event) => [
+    event.existing_event_id, event.old_start_time, event.start_time,
+  ]), [[10, '19:00:00', '19:05:00']]);
+  assert.equal(plan({ ...base, text, existingEvents }).review[0].reason, 'conflicting_existing_listing');
+});

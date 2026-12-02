@@ -10,10 +10,14 @@ const TIME = /(?<![\d:])(?:1[0-2]|[1-9])(?::[0-5]\d)?\s*[ap]\.?m\.?(?![\w:])/gi;
 const NOON = /(?:12\s+)?noon\b/gi;
 const END = /^(?:Moondog Music Shop|Want to change how you receive these emails\?)$/i;
 const PROMO = /^(?:\*?\s*(?:Rocky Mountain Highway|Please |Thanks|Subscribe|Shameless|If |You can |We have |We just |Venmo:|Paypal:|At Moondog\b))/i;
+const CONFIRMATION_LEGEND = /^\*{1,2}\s*definitely happening[.!]?(?:\s*\*{1,2})?$/i;
 const UNKNOWN = /^(?:tba|tbd|n\/a|unknown)\.?$/i;
 const normalize = (text) => String(text || '').normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase()
   .replace(/[’']/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
-const timeKey = (value) => /^\d{2}:\d{2}(?::\d{2})?$/.test(String(value)) ? String(value).slice(0, 5) : '';
+const timeKey = (value) => {
+  const match = /^([01]\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?$/.exec(String(value || ''));
+  return match ? `${match[1]}:${match[2]}:${match[3] || '00'}` : '';
+};
 
 function findDate(header, issueDate) {
   const [, weekday, month, day] = header;
@@ -34,6 +38,7 @@ function extractEmailEvents(text, issueDate) {
   if (typeof text !== 'string' || text.length > 200000) throw new Error('Expected plain text, up to 200,000 characters');
   const candidates = [];
   const reviewLines = [];
+  const confirmationLegendDates = new Set();
   let date;
   let headingCount = 0;
   for (const raw of text.split(/\r?\n/)) {
@@ -47,6 +52,10 @@ function extractEmailEvents(text, issueDate) {
     }
     if (!date) continue;
     if (END.test(line)) break;
+    if (CONFIRMATION_LEGEND.test(line)) {
+      confirmationLegendDates.add(date.format(DATE_FORMAT));
+      continue;
+    }
     if (!line || PROMO.test(line) || /^Open Mics?\b/i.test(line)) continue;
     const isMarked = /^\*/.test(line);
     const cleaned = line.replace(/^[-*]\s*/, '').replace(NOON, '12 p.m.');
@@ -77,6 +86,11 @@ function extractEmailEvents(text, issueDate) {
     }
   }
   if (!headingCount) throw new Error('No dated schedule blocks matched this issue; do not import');
+  // The source puts the legend after some listings. Treat the entire affected
+  // date as a human-review block, including listings after the legend.
+  for (const event of candidates) {
+    if (confirmationLegendDates.has(event.date)) event.parse_warnings.push('date_confirmation_legend');
+  }
   return { candidates, reviewLines };
 }
 
@@ -137,14 +151,15 @@ function planMoondogEmailImport({
     const matches = existing.get(key) || [];
     const sameTime = matches.filter((match) => timeKey(match.start_time) === time);
     const eventWithReason = (reason) => ({ ...event, reason });
-    if (event.parse_warnings.length) out.review.push(eventWithReason('parser_warning'));
-    else if (!event.venue_profile_id) out.review.push(eventWithReason('unverified_venue'));
-    else if (byIdentity.get(key)?.size > 1) out.review.push(eventWithReason('multiple_start_times_in_issue'));
-    else if (sameTime.length || matches.some((match) => match.source_fingerprint === event.fingerprint)) {
-      out.unchanged.push(event);
-    } else if (isCorrection && matches.length === 1 && matches[0].source === 'moondog') {
-      // The independent publisher still has to compare edition ordering and ensure the old
-      // event hasn't been claimed, manually edited, or replaced since this snapshot.
+    const preciseCorrection = isCorrection && event.venue_profile_id && time &&
+      byIdentity.get(key)?.size === 1 && !event.parse_warnings.some((warning) =>
+        ['multiple_start_times', 'multiple_times', 'invalid_time_position'].includes(warning)
+      ) && matches.length === 1 && matches[0].source === 'moondog' &&
+      timeKey(matches[0].start_time) && !sameTime.length;
+    if (preciseCorrection) {
+      // Fingerprints round time to a quarter hour; only the exact source clock
+      // time can establish whether this listing already matches the original.
+      // Corrections are never published, including when the original is staged.
       const prior = matches[0];
       out.correctionCandidates.push({
         ...event,
@@ -153,7 +168,11 @@ function planMoondogEmailImport({
           : { existing_event_id: prior.id }),
         old_start_time: prior.start_time,
       });
-    } else if (matches.length) {
+    } else if (event.parse_warnings.length) out.review.push(eventWithReason('parser_warning'));
+    else if (!event.venue_profile_id) out.review.push(eventWithReason('unverified_venue'));
+    else if (byIdentity.get(key)?.size > 1) out.review.push(eventWithReason('multiple_start_times_in_issue'));
+    else if (time && sameTime.length) out.unchanged.push(event);
+    else if (matches.length) {
       out.review.push(eventWithReason('conflicting_existing_listing'));
     } else {
       out.eligible.push(event);
