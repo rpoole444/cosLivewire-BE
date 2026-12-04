@@ -17,7 +17,8 @@ function moondogTrustedEdition_(message) {
   if (!/\bdmarc=pass\b[^;]*\bheader\.from=mailchimpapp\.com\b/i.test(auth)) return null;
   const subject = moondogMessageHeader_(payload, 'Subject').trim();
   if (!/Moondog Music['’]s Tunes Around Town\s*$/i.test(subject)) return null;
-  const stamp = subject.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4}|\d{2})(?=[\s-])/);
+  // Some editions use an apostrophe for the first date separator only.
+  const stamp = subject.match(/^(\d{1,2})[/'’](\d{1,2})\/(\d{4}|\d{2})(?=[\s-])/);
   if (!stamp) return null;
   const year = Number(stamp[3]) + (stamp[3].length === 2 ? 2000 : 0);
   const iso = [year, stamp[1].padStart(2, '0'), stamp[2].padStart(2, '0')].join('-');

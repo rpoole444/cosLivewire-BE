@@ -39,7 +39,10 @@ let response = 201;
 let releases = 0;
 let gotLock = true;
 const sandbox = vm.createContext({
-  Date: class extends Date { static now() { return Date.parse('2026-12-01T12:00:00Z'); } },
+  Date: class extends Date {
+    constructor(...args) { super(...(args.length ? args : ['2026-12-01T12:00:00Z'])); }
+    static now() { return Date.parse('2026-12-01T12:00:00Z'); }
+  },
   console: { log: msg => logs.push(msg) },
   PropertiesService: { getScriptProperties: () => ({
     getProperty: key => properties[key], getKeys: () => Object.keys(properties),
@@ -105,14 +108,23 @@ sandbox.stageMoondogInbox();
 assert.equal(posts.length, 3);
 gotLock = true;
 properties.MOONDOG_INTAKE_MODE = 'publish_clean';
-const stronger = edition('moondog-strong', "11/27/26 Moondog Music's Tunes Around Town", '2026-11-30T23:03:08Z', {
+const stronger = edition('moondog-strong', "11'27/26 Moondog Music's Tunes Around Town", '2026-11-30T23:03:08Z', {
   auth: auth + '; spf=pass smtp.mailfrom=bounce-mc.us14_169910457.10361963-342e023922@mail158.sea81.mcsv.net',
 });
-const weaker = edition('moondog-weak', "11/28/26 Moondog Music's Tunes Around Town", '2026-11-30T23:10:08Z');
+const weaker = edition('moondog-weak', "11’28/26 Moondog Music's Tunes Around Town", '2026-11-30T23:10:08Z');
 messages.push(stronger, weaker);
 sandbox.stageMoondogInbox();
 assert.deepEqual(posts.slice(3).map((post) => post.body.mode), ['publish_clean', 'stage']);
 properties.MOONDOG_INTAKE_URL = 'https://unrelated.example/api/imports/automation/moondog/stage';
 assert.throws(() => sandbox.stageMoondogInbox(), /private script properties/);
 assert.equal(posts.length, 5);
+assert.deepEqual(posts.slice(3).map((post) => post.body.issue_date), ['2026-11-27', '2026-11-28']);
+assert.equal(sandbox.moondogTrustedEdition_(
+  edition('moondog-dec-003', "12'3/26 Moondog Music's Tunes Around Town", '2026-12-03T18:00:00Z'),
+)?.issueDate, '2026-12-03');
+for (const dateStamp of ["12'3'26", "12’3’26", '12.3/26', "2'30/26", "13’3/26"]) {
+  assert.equal(sandbox.moondogTrustedEdition_(
+    edition('moondog-invalid', dateStamp + " Moondog Music's Tunes Around Town", '2026-12-03T18:00:00Z'),
+  ), null, dateStamp);
+}
 console.log('Moondog Gmail bridge tests passed');
