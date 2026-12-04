@@ -122,3 +122,30 @@ test('exact clock-time corrections survive matching rounded fingerprints', () =>
   ]), [[10, '19:00:00', '19:05:00']]);
   assert.equal(plan({ ...base, text, existingEvents }).review[0].reason, 'conflicting_existing_listing');
 });
+
+test('holds every distinct title sharing a verified venue and clock slot, regardless of order', () => {
+  const conflicting = [
+    'Black Sheep, First Show Name, 7 p.m.',
+    'The Black Sheep, Alternate Show Name, 7 p.m.',
+  ];
+  for (const lines of [conflicting, [...conflicting].reverse()]) {
+    const result = plan({
+      ...base,
+      text: [
+        '** Tuesday, Dec 1',
+        ...lines, lines[0],
+        'Black Sheep, Separately Scheduled Set, 8 p.m.',
+        'Buffalo Lodge, Other Venue Show, 7 p.m.',
+        '** Wednesday, Dec 2',
+        'Black Sheep, Next Date Show, 7 p.m.',
+      ].join('\n'),
+    });
+    assert.deepEqual(result.review.map((event) => event.artist_display).sort(), [
+      'Alternate Show Name', 'First Show Name',
+    ]);
+    assert.ok(result.review.every((event) => event.reason === 'conflicting_titles_at_slot'));
+    assert.deepEqual(result.eligible.map((event) => event.artist_display), [
+      'Separately Scheduled Set', 'Other Venue Show', 'Next Date Show',
+    ]);
+  }
+});

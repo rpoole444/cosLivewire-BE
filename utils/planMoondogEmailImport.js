@@ -120,6 +120,9 @@ function planMoondogEmailImport({
     return venue ? { ...event, venue_profile_id: venue.id } : event;
   });
   const byIdentity = new Map();
+  const identitiesByVenueSlot = new Map();
+  const venueSlot = (event, time) => event.venue_profile_id && time
+    ? `${event.date}|${event.venue_profile_id}|${time}` : null;
   const group = (events) => {
     const result = new Map();
     for (const event of events) {
@@ -138,7 +141,15 @@ function planMoondogEmailImport({
   const out = { eligible: [], unchanged: [], correctionCandidates: [], review: [], reviewLines: malformed };
   for (const event of rows) {
     const key = identity(event);
-    if (key) byIdentity.set(key, new Set([...(byIdentity.get(key) || []), timeKey(event.start_time)]));
+    if (!key) continue;
+    const time = timeKey(event.start_time);
+    if (!byIdentity.has(key)) byIdentity.set(key, new Set());
+    byIdentity.get(key).add(time);
+
+    const slot = venueSlot(event, time);
+    if (!slot) continue;
+    if (!identitiesByVenueSlot.has(slot)) identitiesByVenueSlot.set(slot, new Set());
+    identitiesByVenueSlot.get(slot).add(key);
   }
 
   const seen = new Set();
@@ -168,6 +179,14 @@ function planMoondogEmailImport({
           : { existing_event_id: prior.id }),
         old_start_time: prior.start_time,
       });
+    } else if ((identitiesByVenueSlot.get(venueSlot(event, time))?.size || 0) > 1) {
+      // Distinct titles may be alternate names or legitimately separate sets.
+      // Neither title should win based on its order in the newsletter.
+      if (sameTime.length && !event.parse_warnings.length && byIdentity.get(key)?.size === 1) {
+        out.unchanged.push(event);
+      } else {
+        out.review.push(eventWithReason('conflicting_titles_at_slot'));
+      }
     } else if (event.parse_warnings.length) out.review.push(eventWithReason('parser_warning'));
     else if (!event.venue_profile_id) out.review.push(eventWithReason('unverified_venue'));
     else if (byIdentity.get(key)?.size > 1) out.review.push(eventWithReason('multiple_start_times_in_issue'));

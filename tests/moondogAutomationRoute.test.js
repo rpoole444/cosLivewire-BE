@@ -219,4 +219,50 @@ test('Moondog intake previews, stages once, queues corrections and cannot publis
   assert.equal((await db('events').where({ title: 'Following Normal Date' }).first()).is_approved, 1);
   assert.equal((await db('import_events').where({ batch_id: legend.body.batchId, status: 'pending' })).length, 2);
 
+
+  for (const daysAhead of [2, 3]) {
+    const day = eventDay.add(daysAhead, 'day');
+    const names = daysAhead === 2 ? ['First Slot Name', 'Second Slot Name'] : ['Second Slot Name', 'First Slot Name'];
+    const sameSlot = names.map((title) => `Buffalo Lodge, ${title}, 7 p.m.`);
+    const collisionPayload = { ...autoPayload, message_id: 'gmail:slot-' + daysAhead, text: [
+      `** ${day.format('dddd, MMM D')}`, ...sameSlot, sameSlot[0],
+      'Buffalo Lodge, Different Clock Slot, 9 p.m.',
+    ].join('\n') };
+    const preview = await post(endpoint, { ...collisionPayload, mode: 'preview' });
+    assert.equal(preview.body.cleanCount, 1);
+    assert.equal(preview.body.reviewCount, 2);
+    const collision = await post(endpoint, collisionPayload);
+    assert.equal(collision.status, 201);
+    assert.equal(collision.body.publishedCount, 1);
+    const pending = await db('import_events').where({ batch_id: collision.body.batchId, status: 'pending' });
+    assert.deepEqual(pending.map((event) => event.artist_display).sort(), [...names].sort());
+    assert.ok(pending.every((event) => event.parse_warnings.includes('automation_conflicting_titles_at_slot')));
+    assert.equal((await db('events').where({ date: day.format('YYYY-MM-DD'), start_time: '19:00:00' })).length, 0);
+  }
+
+  const existingDay = eventDay.add(4, 'day');
+  const existingDate = existingDay.format('YYYY-MM-DD');
+  const existingSlot = {
+    id: 100, title: 'Existing Canonical Slot', date: existingDate, start_time: '19:00:00',
+    source: 'moondog', is_approved: true, venue_name: 'Buffalo Lodge', venue_profile_id: 5,
+  };
+  await db('events').insert(existingSlot);
+  const canonicalPayload = { ...autoPayload, message_id: 'gmail:canonical-slot', text: [
+    `** ${existingDay.format('dddd, MMM D')}`,
+    'Buffalo Lodge, Alternative Unverified Title, 7 p.m.',
+    'Buffalo Lodge, Existing Canonical Slot, 7 p.m.',
+  ].join('\n') };
+  const canonicalPreview = await post(endpoint, { ...canonicalPayload, mode: 'preview' });
+  assert.equal(canonicalPreview.body.cleanCount, 0);
+  assert.equal(canonicalPreview.body.unchangedCount, 1);
+  assert.equal(canonicalPreview.body.reviewCount, 1);
+  const canonical = await post(endpoint, canonicalPayload);
+  assert.equal(canonical.status, 201);
+  assert.equal(canonical.body.publishedCount, 0);
+  const pendingAlias = await db('import_events').where({ batch_id: canonical.body.batchId }).select('artist_display', 'status');
+  assert.deepEqual(pendingAlias, [{ artist_display: 'Alternative Unverified Title', status: 'pending' }]);
+  assert.deepEqual(await db('events').where({ date: existingDate }).select('id', 'start_time', 'title'), [
+    { id: 100, start_time: '19:00:00', title: 'Existing Canonical Slot' },
+  ]);
+
 });
