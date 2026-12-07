@@ -220,6 +220,16 @@ test('Moondog intake previews, stages once, queues corrections and cannot publis
   assert.equal((await db('import_events').where({ batch_id: legend.body.batchId, status: 'pending' })).length, 2);
 
 
+  const editorial = await post(endpoint, { ...autoPayload, message_id: 'gmail:editorial', text: [
+    '[Moondog edition contains a publisher editorial warning]',
+    `** ${eventDay.format('dddd, MMM D')}`, 'Buffalo Lodge, ???, 3 p.m.',
+    `** ${nextDay.format('dddd, MMM D')}`, 'Buffalo Lodge, Ordinary Editorial Fixture, 4 p.m.',
+  ].join('\n') });
+  assert.equal(editorial.status, 201);
+  assert.equal(editorial.body.publishedCount, 0);
+  assert.equal((await db('import_events').where({ batch_id: editorial.body.batchId, status: 'pending' })).length, 2);
+  assert.equal((await db('events').whereIn('title', ['???', 'Ordinary Editorial Fixture'])).length, 0);
+
   for (const daysAhead of [2, 3]) {
     const day = eventDay.add(daysAhead, 'day');
     const names = daysAhead === 2 ? ['First Slot Name', 'Second Slot Name'] : ['Second Slot Name', 'First Slot Name'];

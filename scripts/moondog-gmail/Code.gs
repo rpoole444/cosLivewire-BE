@@ -2,6 +2,8 @@ const MOONDOG_SENDER = 'moondogmusiccos@169910457.mailchimpapp.com';
 const MOONDOG_QUERY = 'from:' + MOONDOG_SENDER + ' subject:"Tunes Around Town" newer_than:9d -in:spam -in:trash';
 const MOONDOG_STATE_PREFIX = 'MOONDOG_EDITION_';
 const MOONDOG_MAX_TEXT = 80000;
+const MOONDOG_EDITORIAL_HOLD = '[Moondog edition contains a publisher editorial warning]';
+const MOONDOG_EDITORIAL_WARNING = /\b(?:fake|fictional|planted|joke|made[- ]up)\s+(?:show|event|listing)s?\b/i;
 
 function moondogMessageHeader_(payload, name) {
   return (payload.headers || []).find(item => String(item.name).toLowerCase() === name.toLowerCase())?.value || '';
@@ -59,7 +61,10 @@ function moondogListingsOnly_(body) {
   if (first < 0) return '';
   const rest = lines.slice(first);
   const end = rest.findIndex(line => /^\s*(?:={5,}|unsubscribe from this list|update subscription preferences)\s*/i.test(line));
-  return (end < 0 ? rest : rest.slice(0, end)).join('\n')
+  // Preserve the warning as a marker, not subscriber-only intro text.
+  const needsReview = MOONDOG_EDITORIAL_WARNING.test(lines.slice(0, first).join(' '));
+  return (needsReview ? MOONDOG_EDITORIAL_HOLD + '\n' : '')
+    + (end < 0 ? rest : rest.slice(0, end)).join('\n')
     .replace(/https?:\/\/[^\s)>]+/gi, '[link omitted]').trim();
 }
 
@@ -125,6 +130,7 @@ function stageMoondogInbox() {
           text, issue_date: candidate.issueDate, message_id: candidate.messageId,
           is_correction: candidate.isCorrection,
           mode: mode === 'publish_clean' && rechecked.publishingSenderVerified && !candidate.isCorrection
+            && !text.startsWith(MOONDOG_EDITORIAL_HOLD + '\n')
             ? 'publish_clean' : 'stage',
         }),
         followRedirects: false,

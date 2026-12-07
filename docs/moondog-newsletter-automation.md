@@ -72,9 +72,16 @@ Other failures require configuration or source inspection.
 
 ## Optional clean-event publishing
 
-Keep publishing off during isolation. After both migrations are verified and
-a normal edition and correction are checked through the authorized rollout,
-explicitly set
+Keep the first hosted pilot review-only. An authenticated edition can still
+contain a deliberate fictional or non-show entry. Verify that a fresh edition
+reaches the normal, non-Trash/non-Spam search and that a correction is visible
+through the same route. The bridge carries recognized editorial warnings into
+staged review without copying the intro, and the planner holds the entire
+edition; question-mark-only billing is held even without an edition warning.
+Test those cases with synthetic listings during isolation. Absence of a warning
+is not confirmation. Before considering publication, agree an explicit source
+signal for editorial exceptions or require independent confirmation for listings,
+verify both migrations, and obtain separate rollout approval. Only then set
 `MOONDOG_AUTOMATION_PUBLISH_ENABLED=true` on that backend and
 `MOONDOG_INTAKE_MODE=publish_clean` in the private verified Gmail bridge.
 The request mode is `publish_clean`; ordinary `stage` remains review-only.

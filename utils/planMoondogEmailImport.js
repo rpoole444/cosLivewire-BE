@@ -11,7 +11,8 @@ const NOON = /(?:12\s+)?noon\b/gi;
 const END = /^(?:Moondog Music Shop|Want to change how you receive these emails\?)$/i;
 const PROMO = /^(?:\*?\s*(?:Rocky Mountain Highway|Please |Thanks|Subscribe|Shameless|If |You can |We have |We just |Venmo:|Paypal:|At Moondog\b))/i;
 const CONFIRMATION_LEGEND = /^\*{1,2}\s*definitely happening[.!]?(?:\s*\*{1,2})?$/i;
-const UNKNOWN = /^(?:tba|tbd|n\/a|unknown)\.?$/i;
+const UNKNOWN = /^(?:(?:tba|tbd|n\/a|unknown)\.?|[?\s]+)$/i;
+const EDITORIAL_WARNING = /\[Moondog edition contains a publisher editorial warning\]|\b(?:fake|fictional|planted|joke|made[- ]up)\s+(?:show|event|listing)s?\b/i;
 const normalize = (text) => String(text || '').normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase()
   .replace(/[’']/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
 const timeKey = (value) => {
@@ -41,7 +42,10 @@ function extractEmailEvents(text, issueDate) {
   const confirmationLegendDates = new Set();
   let date;
   let headingCount = 0;
-  for (const raw of text.split(/\r?\n/)) {
+  const lines = text.split(/\r?\n/);
+  const firstHeading = lines.findIndex((line) => DAY.test(line.trim()));
+  const editorialHold = firstHeading > 0 && EDITORIAL_WARNING.test(lines.slice(0, firstHeading).join(' '));
+  for (const raw of lines) {
     const line = raw.trim();
     const header = DAY.exec(line);
     if (header) {
@@ -89,6 +93,7 @@ function extractEmailEvents(text, issueDate) {
   // The source puts the legend after some listings. Treat the entire affected
   // date as a human-review block, including listings after the legend.
   for (const event of candidates) {
+    if (editorialHold) event.parse_warnings.push('edition_editorial_warning');
     if (confirmationLegendDates.has(event.date)) event.parse_warnings.push('date_confirmation_legend');
   }
   return { candidates, reviewLines };

@@ -17,7 +17,7 @@ const edition = (id, subject, time, overrides = {}) => {
   return {
     id, internalDate: String(Date.parse(time)),
     payload: { mimeType: 'multipart/alternative', headers,
-      parts: [{ mimeType: 'text/plain', body: { size: text.length, data: Buffer.from('Newsletter intro with https://example.com/private\n' + text + '\nUnsubscribe from this list\nfooter').toString('base64url') } }],
+      parts: [{ mimeType: 'text/plain', body: { size: text.length, data: Buffer.from((overrides.intro ?? 'Newsletter intro with https://example.com/private') + '\n' + text + '\nUnsubscribe from this list\nfooter').toString('base64url') } }],
     },
   };
 };
@@ -127,4 +127,14 @@ for (const dateStamp of ["12'3'26", "12’3’26", '12.3/26', "2'30/26", "13’3
     edition('moondog-invalid', dateStamp + " Moondog Music's Tunes Around Town", '2026-12-03T18:00:00Z'),
   ), null, dateStamp);
 }
+properties.MOONDOG_INTAKE_URL = endpoint;
+messages.push(edition('moondog-editorial', "11/29/26 Moondog Music's Tunes Around Town", '2026-11-30T23:18:00Z', {
+  auth: auth + '; spf=pass smtp.mailfrom=bounce-mc.us14_169910457.10361963-342e023922@mail158.sea81.mcsv.net',
+  intro: 'Private intro https://example.com/private\nPS: This week’s fake\nlisting was inspired by a football game.',
+}));
+sandbox.stageMoondogInbox();
+assert.deepEqual(posts[5].body, {
+  text: '[Moondog edition contains a publisher editorial warning]\n' + text,
+  issue_date: '2026-11-29', message_id: 'moondog-editorial', is_correction: false, mode: 'stage',
+});
 console.log('Moondog Gmail bridge tests passed');

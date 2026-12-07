@@ -149,3 +149,18 @@ test('holds every distinct title sharing a verified venue and clock slot, regard
     ]);
   }
 });
+
+test('holds every date after an intro editorial warning, and punctuation-only billing without a warning', () => {
+  const listings = ['** Tuesday, Dec 1', 'Black Sheep, ???, 7 p.m.',
+    '** Wednesday, Dec 2', 'Buffalo Lodge, Ordinary Show, 8 p.m.'].join('\n');
+  for (const intro of ['PS: This week’s fake\nlisting was inspired by a football game.',
+    '[Moondog edition contains a publisher editorial warning]']) {
+    const held = plan({ ...base, text: intro + '\n' + listings });
+    assert.equal(held.eligible.length, 0);
+    assert.equal(held.review.length, 2);
+    assert.ok(held.review.every((e) => e.parse_warnings.includes('edition_editorial_warning')));
+  }
+  const normal = plan({ ...base, text: listings });
+  assert.deepEqual(normal.eligible.map((e) => e.artist_display), ['Ordinary Show']);
+  assert.deepEqual(normal.review.map((e) => e.parse_warnings), [['artist_missing']]);
+});
