@@ -37,6 +37,30 @@ manual Moondog and profile imports do not require automation configuration.
    supposed staging setup or attempt to point it at another hostname. See
    [the bridge guide](../scripts/moondog-gmail/README.md) for the gated real pilot.
 
+## Verify the partner schedule before handoff
+
+- Identify the intended approved Moondog promoter profile and its slug. In the
+  authorized environment, confirm the account behind the profile matches the
+  owner resolved for promoted Moondog events. The staged promoter ID alone does
+  not establish that link. If ownership cannot be verified, stop before rollout
+  or sharing an embed. Do not change ownership to make a test pass.
+- With synthetic accounts and a unique future show in isolation, stage and
+  advance it through normal review. Verify the show stays out of public views
+  until final approval. After approval, check that it appears exactly once
+  on the public calendar and in the intended promoter's Upcoming schedule
+  (`GET /api/artists/<slug>/schedule?mode=upcoming`). Record the event ID.
+- Approve an artist claim in isolation. Verify the artist's schedule gains the
+  same ID, the promoter's schedule retains it, and there is still only one
+  public calendar entry. Compare fresh responses; the public schedule can
+  serve cached or stale results.
+- Include an approved non-Moondog event owned by the promoter in this test.
+  Upcoming is owner-based, not a Moondog-only feed. If the partner wants a
+  curated subset, select the expected event IDs in Top Picks and verify that
+  only those selected, approved, upcoming events appear. The embed defaults to
+  five shows and supports at most twelve; it is not the full newsletter.
+  Preview `/embed/artists/<slug>?mode=top-picks&layout=compact&limit=5`
+  only after resolving the correct profile. Share nothing without approval.
+
 ## Request
 
 `POST /api/imports/automation/moondog/stage` with a bearer token and JSON:
