@@ -1,5 +1,5 @@
 // Run against a disposable in-memory PostgreSQL engine, never production.
-// NODE_PATH may point to an isolated installation of @electric-sql/pglite and @electric-sql/pglite-socket.
+// Run with npm run test:integration.
 const assert = require('node:assert/strict');
 const { PGlite } = require('@electric-sql/pglite');
 const { PGLiteSocketServer } = require('@electric-sql/pglite-socket');
@@ -9,9 +9,10 @@ const path = require('node:path');
 
 (async () => {
   const db = await PGlite.create();
-  const port = 33583;
-  const server = new PGLiteSocketServer({ db, host: '127.0.0.1', port });
+  const server = new PGLiteSocketServer({ db, host: '127.0.0.1', port: 0 });
   await server.start();
+  const port = Number(server.getServerConn().split(':').at(-1));
+  assert.ok(port > 0);
   const k = knex({
     client: 'pg', connection: { host: '127.0.0.1', port, user: 'postgres', database: 'postgres' },
     pool: { min: 0, max: 1 }, migrations: { directory: path.resolve(__dirname, '../db/migrations') },

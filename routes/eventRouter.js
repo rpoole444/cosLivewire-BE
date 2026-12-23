@@ -359,11 +359,18 @@ eventRouter.put('/review/bulk', isAdmin, async (req, res) => {
  */
 eventRouter.put('/review/:eventId', isAdmin, async (req, res) => {
   try {
-    const { eventId }  = req.params;
-    const { isApproved, admin_notes: adminNotes } = req.body;
+    const eventId = Number(req.params.eventId);
+    const { isApproved, admin_notes: adminNotes } = req.body || {};
+    if (!Number.isSafeInteger(eventId) || eventId <= 0 || typeof isApproved !== 'boolean') {
+      return res.status(400).json({ message: 'A valid event and approval status are required.' });
+    }
 
-    const updatedEventArr = await updateEventStatus(eventId, isApproved);
-    const updatedEvent    = updatedEventArr[0];
+    const transition = await updateEventStatus(eventId, isApproved);
+    if (!transition) return res.status(404).json({ message: 'Event not found.' });
+    const updatedEvent = transition.event;
+    if (!transition.changed) {
+      return res.json({ event: updatedEvent, changed: false, message: 'Event status already set.' });
+    }
 
     // ---------- e-mail notifications ----------
     if (isApproved && !updatedEvent.source_import_event_id) {
@@ -388,7 +395,7 @@ eventRouter.put('/review/:eventId', isAdmin, async (req, res) => {
       }
     }
 
-    res.json({ event: updatedEvent, message: 'Event status updated successfully.' });
+    res.json({ event: updatedEvent, changed: true, message: 'Event status updated successfully.' });
   } catch (error) {
     console.error(error);
     res.status(500).json({ message: 'Internal server error.' });
@@ -851,17 +858,54 @@ eventRouter.delete('/:eventId/claim', isAdmin, async (req, res) => {
   }
 });
 
+// Authenticate and establish management rights before the multipart storage
+// engine sees a file. A denied or missing event must never create an S3 object.
+const requireEventEditAccess = async (req, res, next) => {
+  const eventId = Number(req.params.eventId);
+  if (!Number.isSafeInteger(eventId) || eventId <= 0) {
+    return res.status(400).json({ message: 'A valid event ID is required' });
+  }
+  try {
+    const event = await findEventById(eventId);
+    if (!event) return res.status(404).json({ message: 'Event not found' });
+    if (!canEditEvent(event, req.user)) {
+      return res.status(403).json({ message: 'Not authorized to edit this event' });
+    }
+    return next();
+  } catch (error) {
+    console.error('Error checking event edit access:', error);
+    return res.status(500).json({ message: 'Internal server error' });
+  }
+};
+
+const cleanUnusedReplacementPoster = async (file) => {
+  if (!file?.key) return;
+  try {
+    await s3.send(new DeleteObjectCommand({
+      Bucket: process.env.AWS_S3_BUCKET_NAME,
+      Key: file.key,
+    }));
+  } catch (cleanupError) {
+    console.error('Failed to clean up unused replacement poster:', cleanupError);
+  }
+};
+
 /**
  * Edit/update event data
  */
-eventRouter.put('/:eventId', ensureAuth, upload.single('poster'), async (req, res) => {
+eventRouter.put('/:eventId', ensureAuth, requireEventEditAccess, upload.single('poster'), async (req, res) => {
+  let replacementCommitted = false;
   try {
     const { eventId } = req.params;
     const event = await findEventById(eventId);
-    if (!event) return res.status(404).json({ message: 'Event not found' });
-
-    // 🔐 Auth check
+    // Ownership or the record itself may change while uploading. Recheck
+    // afterward so a late denial cannot retain an unused replacement object.
+    if (!event) {
+      await cleanUnusedReplacementPoster(req.file);
+      return res.status(404).json({ message: 'Event not found' });
+    }
     if (!canEditEvent(event, req.user)) {
+      await cleanUnusedReplacementPoster(req.file);
       return res.status(403).json({ message: 'Not authorized to edit this event' });
     }
 
@@ -913,22 +957,13 @@ eventRouter.put('/:eventId', ensureAuth, upload.single('poster'), async (req, re
       updated_at: knex.fn.now(),
     };
 
-    let updatedEvent;
-    try {
-      updatedEvent = await updateEvent(eventId, sanitizedPayload);
-    } catch (updateError) {
-      if (req.file?.key) {
-        try {
-          await s3.send(new DeleteObjectCommand({
-            Bucket: process.env.AWS_S3_BUCKET_NAME,
-            Key: req.file.key,
-          }));
-        } catch (cleanupError) {
-          console.error('Failed to clean up unused replacement poster:', cleanupError);
-        }
-      }
-      throw updateError;
+    const updatedEvent = await updateEvent(eventId, sanitizedPayload);
+    if (!updatedEvent.length) {
+      await cleanUnusedReplacementPoster(req.file);
+      return res.status(404).json({ message: 'Event not found' });
     }
+    // Do not clean the new poster after the database has referenced it.
+    replacementCommitted = true;
 
     // A previous poster can be shared by other events or profiles. Keep it here;
     // orphan cleanup requires checking references outside this one event.
@@ -941,6 +976,7 @@ eventRouter.put('/:eventId', ensureAuth, upload.single('poster'), async (req, re
     });
 
   } catch (error) {
+    if (!replacementCommitted) await cleanUnusedReplacementPoster(req.file);
     console.error('Error updating event:', error);
     res.status(500).json({ message: 'Internal server error' });
   }
