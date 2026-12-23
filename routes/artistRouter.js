@@ -11,6 +11,7 @@ const { fromEnv } = require('@aws-sdk/credential-provider-env');
 const { ensureAuth } = require('../middleware/auth')
 const isAdmin = require('../utils/isAdmin');
 const artistRouter = express.Router();
+artistRouter.use('/profile-claims', require('./profileClaimsRouter'));
 const Artist = require('../models/Artist');
 const {
   recalcListingForUser,
@@ -660,6 +661,9 @@ artistRouter.post(
       if (!display_name || !contact_email) {
         return res.status(400).json({ message: 'Display name and contact email are required.' });
       }
+      if (slug.length > 160 || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug)) {
+        return res.status(400).json({ message: 'Profile URL must use lowercase letters, numbers, and single hyphens.' });
+      }
       if (!files?.profile_image?.[0]) {
         return res.status(400).json({ message: 'Please upload a profile image.' });
       }
@@ -722,12 +726,16 @@ artistRouter.post(
           !existingWithSlug.is_approved &&
           !existingWithSlug.is_listed &&
           !existingWithSlug.deleted_at;
-        const claimableShell =
-          existingWithSlug.is_shell &&
-          !existingWithSlug.user_id &&
-          !existingWithSlug.deleted_at;
+        // Existing public placeholders must use independent ownership review.
+        // Never transfer or overwrite a shell during ordinary profile creation.
+        if (existingWithSlug.is_shell && existingWithSlug.user_id == null && !existingWithSlug.deleted_at) {
+          return res.status(409).json({
+            message: 'This public profile already exists. Open its page and submit an ownership claim for review.',
+            code: 'profile_claim_required',
+          });
+        }
 
-        if (!reusableOwnDraft && !claimableShell) {
+        if (!reusableOwnDraft) {
           return res.status(409).json({
             message: `${isVenueProfile ? 'A venue' : 'An artist'} with that slug already exists`,
           });
@@ -738,7 +746,6 @@ artistRouter.post(
           .update({
             ...profilePayload,
             is_shell: false,
-            shell_claimed_at: claimableShell ? new Date() : existingWithSlug.shell_claimed_at,
             updated_at: new Date(),
           })
           .returning('*');

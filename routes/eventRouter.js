@@ -21,7 +21,7 @@ const isAdmin = require('../utils/isAdmin');
 const { hasProAccess } = require('../utils/access');
 const { normalizeRegion } = require('../utils/regions');
 const { findVenueProfileIdByInput } = require('../utils/venueProfiles');
-const { imageFileFilter, safeFileName, extractS3Key } = require('../utils/uploadPolicy');
+const { imageFileFilter, safeFileName } = require('../utils/uploadPolicy');
 const { ensureAuth } = require('../middleware/auth');
 const {
   canEditEvent,
@@ -400,12 +400,14 @@ eventRouter.get('/admin/summary', isAdmin, async (req, res) => {
     const [
       pendingEvents,
       pendingProfiles,
+      pendingProfileClaims,
       pendingClaims,
       recentApprovedEvents,
       recentImports,
     ] = await Promise.all([
       knex('events').where({ is_approved: false }).count({ count: '*' }).first(),
       knex('artists').where({ is_approved: false }).whereNull('deleted_at').count({ count: '*' }).first(),
+      knex('profile_claim_requests').where({ status: 'pending' }).count({ count: '*' }).first(),
       knex('event_claim_requests').where({ status: 'pending' }).count({ count: '*' }).first(),
       knex('events')
         .select('id', 'title', 'slug', 'date', 'start_time', 'venue_name', 'region', 'updated_at', 'source_label')
@@ -435,7 +437,7 @@ eventRouter.get('/admin/summary', isAdmin, async (req, res) => {
     return res.json({
       counts: {
         pending_events: toNumber(pendingEvents),
-        pending_profiles: toNumber(pendingProfiles),
+        pending_profiles: toNumber(pendingProfiles) + toNumber(pendingProfileClaims),
         pending_claims: toNumber(pendingClaims),
       },
       recent_approved_events: recentApprovedEvents,
@@ -863,7 +865,6 @@ eventRouter.put('/:eventId', ensureAuth, upload.single('poster'), async (req, re
       return res.status(403).json({ message: 'Not authorized to edit this event' });
     }
 
-    const oldPosterKey = req.file && event.poster ? extractS3Key(event.poster) : null;
     const poster = req.file
       ? `https://${process.env.AWS_S3_BUCKET_NAME}.s3.${process.env.AWS_REGION}.amazonaws.com/${req.file.key}`
       : event.poster;
@@ -929,18 +930,8 @@ eventRouter.put('/:eventId', ensureAuth, upload.single('poster'), async (req, re
       throw updateError;
     }
 
-    // Preserve the old image until the database points at the replacement.
-    if (oldPosterKey) {
-      try {
-        await s3.send(new DeleteObjectCommand({
-          Bucket: process.env.AWS_S3_BUCKET_NAME,
-          Key: oldPosterKey,
-        }));
-      } catch (deleteError) {
-        console.error('Failed to delete replaced poster from S3:', deleteError);
-      }
-    }
-
+    // A previous poster can be shared by other events or profiles. Keep it here;
+    // orphan cleanup requires checking references outside this one event.
     res.json({
       event: {
         ...updatedEvent[0],
