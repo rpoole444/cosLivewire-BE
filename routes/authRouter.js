@@ -16,6 +16,8 @@ const { imageFileFilter, safeFileName, extractS3Key } = require('../utils/upload
 const { clientKey, createRateLimit } = require('../middleware/rateLimit');
 const { userResponse } = require('../utils/userResponse');
 const { parseGenreSelection } = require('../utils/profileInput');
+const { createNewsletterRouter } = require('./newsletterRouter');
+const { sanitizeRedirectPath, googleLoginSuccessUrl, googleLoginErrorUrl } = require('../utils/authRedirect');
 
 const authRouter = express.Router();
 const loginRateLimit = createRateLimit({
@@ -73,8 +75,6 @@ const validatePassword = (password) => {
 
 const passwordHashSaltRounds = () => Number(process.env.BCRYPT_SALT_ROUNDS) || 10;
 
-const createNewsletterToken = () => crypto.randomBytes(32).toString('hex');
-
 const getFrontendBaseUrl = () => (
   process.env.FRONTEND_BASE_URL ||
   process.env.FRONTEND_URL ||
@@ -103,14 +103,6 @@ const requireGoogleLoginConfig = (req, res) => {
     return null;
   }
   return config;
-};
-
-const sanitizeRedirectPath = (value) => {
-  const fallback = '/UserProfile';
-  if (!value) return fallback;
-  const redirect = String(value);
-  if (!redirect.startsWith('/') || redirect.startsWith('//')) return fallback;
-  return redirect;
 };
 
 const splitGoogleName = (name = '') => {
@@ -200,11 +192,11 @@ authRouter.get('/google/callback', async (req, res) => {
   try {
     const { code, state, error } = req.query;
     if (error) {
-      return res.redirect(`${redirectBase}/LoginPage?googleLogin=error&message=${encodeURIComponent(String(error))}`);
+      return res.redirect(googleLoginErrorUrl(redirectBase, redirectPath, error));
     }
 
     if (!code || !state || state !== req.session?.googleLoginOAuthState) {
-      return res.redirect(`${redirectBase}/LoginPage?googleLogin=error&message=${encodeURIComponent('Invalid Google login response.')}`);
+      return res.redirect(googleLoginErrorUrl(redirectBase, redirectPath, 'Invalid Google login response.'));
     }
 
     const config = getGoogleLoginConfig(req);
@@ -239,7 +231,7 @@ authRouter.get('/google/callback', async (req, res) => {
     req.logIn(user, async (loginError) => {
       if (loginError) {
         console.error('Google login session failed:', loginError);
-        return res.redirect(`${redirectBase}/LoginPage?googleLogin=error&message=${encodeURIComponent('Unable to create login session.')}`);
+        return res.redirect(googleLoginErrorUrl(redirectBase, redirectPath, 'Unable to create login session.'));
       }
 
       try {
@@ -248,11 +240,11 @@ authRouter.get('/google/callback', async (req, res) => {
         console.error('Google login status update failed:', statusError);
       }
 
-      return res.redirect(`${redirectBase}${redirectPath}${redirectPath.includes('?') ? '&' : '?'}googleLogin=success`);
+      return res.redirect(googleLoginSuccessUrl(redirectBase, redirectPath));
     });
   } catch (callbackError) {
     console.error('Google login callback failed:', callbackError);
-    return res.redirect(`${redirectBase}/LoginPage?googleLogin=error&message=${encodeURIComponent(callbackError.message || 'Google login failed.')}`);
+    return res.redirect(googleLoginErrorUrl(redirectBase, redirectPath, callbackError.message || 'Google login failed.'));
   }
 });
 
@@ -637,101 +629,11 @@ authRouter.get('/users', async (req, res) => {
   }
 });
 
-authRouter.post('/newsletter', async (req, res) => {
-  if (!req.isAuthenticated() || !req.user.is_admin) {
-    return res.status(403).json({ message: 'Not authorized' });
-  }
-
-  const subject = String(req.body?.subject || '').trim();
-  const message = String(req.body?.message || '').trim();
-  const previewText = String(req.body?.preview_text || '').trim();
-  const dryRun = req.body?.dry_run === true;
-
-  if (!subject || !message) {
-    return res.status(400).json({ message: 'Subject and message are required.' });
-  }
-
-  try {
-    const users = await knex('users')
-      .select('id', 'email', 'newsletter_opt_out_at', 'newsletter_unsubscribe_token')
-      .whereNotNull('email')
-      .whereNull('newsletter_opt_out_at')
-      .orderBy('id', 'asc');
-
-    const recipientsByEmail = new Map();
-    users.forEach((user) => {
-      const email = String(user.email || '').trim().toLowerCase();
-      if (email && email.includes('@') && !recipientsByEmail.has(email)) {
-        recipientsByEmail.set(email, user);
-      }
-    });
-    const recipients = Array.from(recipientsByEmail.values());
-
-    if (dryRun) {
-      return res.json({
-        dry_run: true,
-        recipient_count: recipients.length,
-        message: `${recipients.length} users would receive this newsletter.`,
-      });
-    }
-
-    const failed = [];
-    for (const user of recipients) {
-      let token = user.newsletter_unsubscribe_token;
-      if (!token) {
-        token = createNewsletterToken();
-        await knex('users')
-          .where({ id: user.id })
-          .whereNull('newsletter_unsubscribe_token')
-          .update({ newsletter_unsubscribe_token: token });
-      }
-
-      try {
-        await sendNewsletterEmail({
-          to: user.email,
-          subject,
-          message,
-          previewText,
-          unsubscribeUrl: newsletterUnsubscribeUrl(token),
-        });
-      } catch (error) {
-        console.error('Newsletter e-mail failed:', user.email, error);
-        failed.push(user.email);
-      }
-    }
-
-    return res.json({
-      sent_count: recipients.length - failed.length,
-      failed_count: failed.length,
-      failed,
-      message: `Newsletter sent to ${recipients.length - failed.length} users.`,
-    });
-  } catch (error) {
-    console.error('Newsletter send failed:', error);
-    return res.status(500).json({ message: 'Unable to send newsletter.' });
-  }
-});
-
-authRouter.post('/newsletter/unsubscribe/:token', async (req, res) => {
-  const token = String(req.params.token || '').trim();
-  if (!token) return res.status(400).json({ message: 'Invalid unsubscribe link.' });
-
-  try {
-    const [updated] = await knex('users')
-      .where({ newsletter_unsubscribe_token: token })
-      .update({ newsletter_opt_out_at: knex.fn.now() })
-      .returning(['id', 'email', 'newsletter_opt_out_at']);
-
-    if (!updated) {
-      return res.status(404).json({ message: 'Unsubscribe link not found.' });
-    }
-
-    return res.json({ message: 'You have been unsubscribed from platform update emails.' });
-  } catch (error) {
-    console.error('Newsletter unsubscribe failed:', error);
-    return res.status(500).json({ message: 'Unable to unsubscribe right now.' });
-  }
-});
+authRouter.use('/newsletter', createNewsletterRouter({
+  db: knex,
+  sendNewsletterEmail,
+  unsubscribeUrl: newsletterUnsubscribeUrl,
+}));
 
 // Forgot password reset link sent to user email
 authRouter.post('/forgot-password', passwordResetRateLimit, async (req, res) => {

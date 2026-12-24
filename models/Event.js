@@ -124,12 +124,17 @@ const getEventsForReview = async () => {
 };
 
 
-const updateEventStatus = (eventId, isApproved) => {
-  return knex('events')
-    .where({ id: eventId })
+const updateEventStatus = (eventId, isApproved) => knex.transaction(async (trx) => {
+  // Serialize moderation of the same event. Only the request that actually
+  // changes the approval flag may issue a notification after commit.
+  const current = await trx('events').where({ id: eventId }).forUpdate().first();
+  if (!current) return null;
+  if (current.is_approved === isApproved) return { event: current, changed: false };
+  const [updated] = await trx('events').where({ id: eventId })
     .update({ is_approved: isApproved })
-    .returning('*'); // For PostgreSQL to return the updated row
-};
+    .returning('*');
+  return { event: updated, changed: true };
+});
 
 const getAllEvents = async ({ region, from, to, limit } = {}) => {
   const query = knex('events')
